@@ -27,6 +27,7 @@ from leviathan.cogs.quemfalou import (
     escolher_citacao,
     houve_movimento,
     houve_palpite_na_ultima_rodada,
+    janela_sorteavel,
     marcar_acerto,
     mensagem_elegivel,
     registrar_palpite,
@@ -92,11 +93,11 @@ def test_curta_demais_nao_entra():
 
 
 def test_poucas_palavras_nao_entra():
-    # Passa nos 25 caracteres, mas não nas 4 palavras.
-    tres_palavras = "supercalifragilisticexpialidocious antidisestablishmentarianism ok"
-    assert len(tres_palavras) >= MIN_CARACTERES
-    assert len(tres_palavras.split()) < MIN_PALAVRAS
-    assert texto_elegivel(tres_palavras) is False
+    # Passa nos 25 caracteres, mas não no mínimo de palavras.
+    uma_palavra = "supercalifragilisticexpialidocious"
+    assert len(uma_palavra) >= MIN_CARACTERES
+    assert len(uma_palavra.split()) < MIN_PALAVRAS
+    assert texto_elegivel(uma_palavra) is False
 
 
 def test_so_link_nao_entra():
@@ -520,3 +521,34 @@ async def test_palpite_de_rodada_antiga_nao_vale(db, rodada):
 
 async def test_guild_sem_rodada_nenhuma_nao_tem_palpite(db):
     assert await houve_palpite_na_ultima_rodada(db, 42) is False
+
+
+# -- janela do sorteio no histórico -------------------------------------------
+
+AGORA = datetime(2026, 12, 29, tzinfo=timezone.utc)
+LIMITE = AGORA - timedelta(days=7)
+
+
+def test_janela_vai_da_primeira_a_ultima_mensagem():
+    primeira = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    ultima = datetime(2025, 6, 1, tzinfo=timezone.utc)
+    assert janela_sorteavel(primeira, ultima, LIMITE) == (primeira, ultima)
+
+
+def test_janela_respeita_a_idade_minima():
+    primeira = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    assert janela_sorteavel(primeira, AGORA, LIMITE) == (primeira, LIMITE)
+
+
+def test_sem_ultima_mensagem_conhecida_usa_o_limite():
+    primeira = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    assert janela_sorteavel(primeira, None, LIMITE) == (primeira, LIMITE)
+
+
+def test_canal_vazio_nao_tem_janela():
+    assert janela_sorteavel(None, None, LIMITE) is None
+
+
+def test_canal_so_com_mensagens_recentes_nao_tem_janela():
+    primeira = AGORA - timedelta(days=2)
+    assert janela_sorteavel(primeira, AGORA, LIMITE) is None

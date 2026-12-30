@@ -343,12 +343,18 @@ A fonte é configurável: `citacoes` (a tabela do `/quote`, que já guarda `clea
 `historico` (sorteio direto dos canais) ou `ambos`.
 
 No histórico, a técnica evita paginar anos de mensagens: escolhe um canal elegível,
-sorteia um instante entre a criação do canal e 7 dias atrás, converte com
-`discord.utils.time_snowflake` e lê 100 mensagens em volta com `history(around=...)`.
-São até 5 tentativas antes de desistir.
+sorteia um instante entre a **primeira e a última mensagem** do canal (nunca depois
+de 7 dias atrás), converte com `discord.utils.time_snowflake` e lê 100 mensagens em
+volta com `history(around=...)`. A data da primeira mensagem custa uma chamada por
+canal e fica em cache. Usar a criação do canal como ponta fazia o sorteio cair em
+trechos vazios e repetir sempre as mesmas mensagens das bordas, que iam se esgotando.
+
+Os canais são sorteados com peso pelo tamanho do trecho com mensagens (canal vazio
+pesa zero), e as tentativas rodam em lotes de 4 canais em paralelo — o rate limit de
+histórico é por canal. São até 12 tentativas, com teto de 20 s no sorteio inteiro.
 
 A mensagem precisa passar por todos os filtros: não é de bot, tem pelo menos 25
-caracteres e 4 palavras **descontando os links** (o que resolve "não é só link" de
+caracteres e 2 palavras **descontando os links** (o que resolve "não é só link" de
 brinde), não parece comando de bot, não é do canal do jogo, e **o autor ainda está no
 servidor** — se saiu, ninguém conseguiria acertar. Uma mensagem que já virou rodada
 nunca volta: o `UNIQUE (guild_id, origem_message_id)` garante isso.

@@ -44,7 +44,7 @@ MESES = (
 # -- filtros da mensagem sorteada -------------------------------------------
 
 MIN_CARACTERES = 25
-MIN_PALAVRAS = 4
+MIN_PALAVRAS = 2
 
 URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 # Prefixo de pontuação seguido de letra é quase sempre comando de bot (!play,
@@ -52,7 +52,12 @@ URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 COMANDO_RE = re.compile(r"^\s*[!?/.$%&+\-=~;,|^]{1,2}[A-Za-z]")
 
 #: Quantos canais/janelas tentar antes de desistir de sortear do histórico.
-TENTATIVAS_HISTORICO = 5
+TENTATIVAS_HISTORICO = 12
+#: Quantas tentativas rodam em paralelo, cada uma num canal diferente. Os rate
+#: limits de histórico são por canal, então paralelizar entre canais é de graça.
+PARALELO_HISTORICO = 4
+#: Teto de tempo do sorteio inteiro, para o /quemfalou agora nunca ficar pendurado.
+TEMPO_MAX_SORTEIO = 20.0
 #: Mensagens lidas em volta do instante sorteado.
 JANELA_HISTORICO = 100
 #: Margem mínima de idade: nada recente demais vira rodada.
@@ -85,7 +90,7 @@ def texto_elegivel(conteudo: str) -> bool:
     """Se o texto tem substância suficiente para virar rodada.
 
     Os links são removidos antes de medir, o que resolve os três critérios de uma
-    vez: "pelo menos 25 caracteres", "pelo menos 4 palavras" e "não é só link" —
+    vez: "pelo menos 25 caracteres", "pelo menos MIN_PALAVRAS palavras" e "não é só link" —
     uma mensagem que só tem URL sobra vazia e é rejeitada.
     """
     if COMANDO_RE.match(conteudo):
@@ -127,6 +132,25 @@ def dentro_do_silencio(hora: int, inicio: int, fim: int) -> bool:
     if inicio < fim:
         return inicio <= hora < fim
     return hora >= inicio or hora < fim
+
+
+def janela_sorteavel(
+    primeira: datetime | None, ultima: datetime | None, limite: datetime
+) -> tuple[datetime, datetime] | None:
+    """Intervalo em que vale sortear um instante num canal.
+
+    Vai da primeira mensagem do canal até a última (ou até ``limite``, o que vier
+    antes). Usar a criação do canal e "agora" como pontas fazia boa parte dos
+    sorteios cair em trechos vazios — antes da primeira mensagem ou depois de o
+    canal morrer —, e o ``around`` devolvia sempre as mesmas mensagens das bordas.
+    Elas iam sendo usadas e o sorteio passava a falhar cada vez mais.
+    """
+    if primeira is None:
+        return None  # canal sem mensagem nenhuma
+    fim = limite if ultima is None else min(ultima, limite)
+    if primeira >= fim:
+        return None
+    return primeira, fim
 
 
 def data_aproximada(quando: datetime) -> str:
@@ -608,6 +632,9 @@ class QuemFalou(commands.Cog):
         # Uma rodada por guild de cada vez; o lock evita que o agendador e o
         # /quemfalou agora criem duas ao mesmo tempo.
         self._locks: dict[int, asyncio.Lock] = {}
+        # Data da primeira mensagem de cada canal (None = canal vazio). Custa uma
+        # chamada à API por canal, então fica em cache enquanto o cog viver.
+        self._primeira_msg: dict[int, datetime | None] = {}
 
     async def cog_load(self) -> None:
         self.bot.add_dynamic_items(PalpiteSelect)
@@ -731,6 +758,78 @@ class QuemFalou(commands.Cog):
             elegiveis.append(canal)
         return elegiveis
 
+    async def _primeira_mensagem(self, canal: discord.TextChannel) -> datetime | None:
+        if canal.id in self._primeira_msg:
+            return self._primeira_msg[canal.id]
+        primeira: datetime | None = None
+        async for mensagem in canal.history(limit=1, oldest_first=True):
+            primeira = mensagem.created_at
+        self._primeira_msg[canal.id] = primeira
+        return primeira
+
+    def _peso_canal(self, canal: discord.TextChannel, limite: datetime) -> float:
+        """Peso do canal no sorteio: o tamanho do trecho com mensagens.
+
+        Sem a primeira mensagem em cache, usa a criação do canal como estimativa.
+        Canal sabidamente vazio ou só com mensagens recentes demais pesa zero.
+        """
+        if canal.id in self._primeira_msg:
+            primeira = self._primeira_msg[canal.id]
+        else:
+            primeira = canal.created_at
+        ultima = (
+            discord.utils.snowflake_time(canal.last_message_id)
+            if canal.last_message_id
+            else None
+        )
+        janela = janela_sorteavel(primeira, ultima, limite)
+        if janela is None:
+            return 0.0
+        return max((janela[1] - janela[0]).total_seconds(), 1.0)
+
+    async def _tentar_canal(
+        self,
+        guild: discord.Guild,
+        config: Config,
+        usadas: set[int],
+        canal: discord.TextChannel,
+        limite: datetime,
+    ) -> list[discord.Message]:
+        """Uma tentativa: lê a janela em volta de um instante sorteado do canal."""
+        try:
+            primeira = await self._primeira_mensagem(canal)
+            ultima = (
+                discord.utils.snowflake_time(canal.last_message_id)
+                if canal.last_message_id
+                else None
+            )
+            janela = janela_sorteavel(primeira, ultima, limite)
+            if janela is None:
+                return []
+            inicio, fim = janela
+            # Instante aleatório no trecho com mensagens, convertido em snowflake:
+            # é o jeito de pedir "mensagens em volta desta data" sem paginar tudo.
+            instante = inicio + (fim - inicio) * random.random()
+            referencia = discord.Object(id=discord.utils.time_snowflake(instante))
+            return [
+                mensagem
+                async for mensagem in canal.history(
+                    around=referencia, limit=JANELA_HISTORICO
+                )
+                if mensagem.id not in usadas
+                and mensagem.created_at < limite
+                and mensagem_elegivel(
+                    conteudo=mensagem.clean_content,
+                    autor_e_bot=mensagem.author.bot,
+                    autor_no_servidor=guild.get_member(mensagem.author.id) is not None,
+                    channel_id=canal.id,
+                    canal_do_jogo=config.channel_id,
+                )
+            ]
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            log.warning("Não consegui ler o histórico de #%s: %s", canal.name, exc)
+            return []
+
     async def sortear_do_historico(
         self,
         guild: discord.Guild,
@@ -743,40 +842,39 @@ class QuemFalou(commands.Cog):
             return None
 
         limite = agora_utc() - IDADE_MINIMA
-        for _ in range(TENTATIVAS_HISTORICO):
-            canal = random.choice(canais)
-            inicio = canal.created_at
-            if limite <= inicio:
-                continue
-            # Instante aleatório na vida do canal, convertido em snowflake: é o
-            # jeito de pedir "mensagens em volta desta data" sem paginar tudo.
-            instante = inicio + (limite - inicio) * random.random()
-            referencia = discord.Object(id=discord.utils.time_snowflake(instante))
 
-            try:
-                candidatas = [
-                    mensagem
-                    async for mensagem in canal.history(
-                        around=referencia, limit=JANELA_HISTORICO
-                    )
-                    if mensagem.id not in usadas
-                    and mensagem_elegivel(
-                        conteudo=mensagem.clean_content,
-                        autor_e_bot=mensagem.author.bot,
-                        autor_no_servidor=guild.get_member(mensagem.author.id) is not None,
-                        channel_id=canal.id,
-                        canal_do_jogo=config.channel_id,
-                    )
-                ]
-            except (discord.Forbidden, discord.HTTPException) as exc:
-                log.warning("Não consegui ler o histórico de #%s: %s", canal.name, exc)
-                continue
+        async def tentar_tudo() -> discord.Message | None:
+            restantes = TENTATIVAS_HISTORICO
+            while restantes > 0:
+                pesos = [self._peso_canal(canal, limite) for canal in canais]
+                vivos = [(c, p) for c, p in zip(canais, pesos) if p > 0]
+                if not vivos:
+                    return None
+                # Lote de canais diferentes, sorteados com peso, lidos em paralelo.
+                lote: list[discord.TextChannel] = []
+                pool = list(vivos)
+                while pool and len(lote) < min(PARALELO_HISTORICO, restantes):
+                    canal, _ = random.choices(pool, weights=[p for _, p in pool])[0]
+                    lote.append(canal)
+                    pool = [(c, p) for c, p in pool if c.id != canal.id]
+                restantes -= len(lote)
 
-            if candidatas:
-                return random.choice(candidatas)
+                resultados = await asyncio.gather(
+                    *(self._tentar_canal(guild, config, usadas, c, limite) for c in lote)
+                )
+                candidatas = [m for lista in resultados for m in lista]
+                if candidatas:
+                    return random.choice(candidatas)
+            return None
 
-        log.info("Nenhuma mensagem elegível após %d tentativas", TENTATIVAS_HISTORICO)
-        return None
+        try:
+            escolhida = await asyncio.wait_for(tentar_tudo(), TEMPO_MAX_SORTEIO)
+        except TimeoutError:
+            log.warning("Sorteio do histórico passou de %.0fs", TEMPO_MAX_SORTEIO)
+            escolhida = None
+        if escolhida is None:
+            log.info("Nenhuma mensagem elegível após %d tentativas", TENTATIVAS_HISTORICO)
+        return escolhida
 
     async def sortear(
         self, guild: discord.Guild, config: Config
