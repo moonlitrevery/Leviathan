@@ -353,10 +353,12 @@ Os canais são sorteados com peso pelo tamanho do trecho com mensagens (canal va
 pesa zero), e as tentativas rodam em lotes de 4 canais em paralelo — o rate limit de
 histórico é por canal. São até 12 tentativas, com teto de 20 s no sorteio inteiro.
 
-A mensagem precisa passar por todos os filtros: não é de bot, tem pelo menos 25
+A mensagem precisa passar por todos os filtros: não é de bot, tem pelo menos 15
 caracteres e 2 palavras **descontando os links** (o que resolve "não é só link" de
-brinde), não parece comando de bot, não é do canal do jogo, e **o autor ainda está no
-servidor** — se saiu, ninguém conseguiria acertar. Uma mensagem que já virou rodada
+brinde), não parece comando de bot e **o autor ainda está no servidor** — se saiu,
+ninguém conseguiria acertar. O próprio canal do jogo entra (costuma ser o chat geral);
+canais marcados como NSFW nunca entram. Quando nada passa, o `/quemfalou agora`
+mostra quais canais foram lidos e quantas mensagens caíram em cada filtro. Uma mensagem que já virou rodada
 nunca volta: o `UNIQUE (guild_id, origem_message_id)` garante isso.
 
 ### A rodada

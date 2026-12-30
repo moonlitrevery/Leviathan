@@ -44,7 +44,7 @@ MESES = (
 
 # -- filtros da mensagem sorteada -------------------------------------------
 
-MIN_CARACTERES = 25
+MIN_CARACTERES = 15
 MIN_PALAVRAS = 2
 
 URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
@@ -91,7 +91,7 @@ def texto_elegivel(conteudo: str) -> bool:
     """Se o texto tem substância suficiente para virar rodada.
 
     Os links são removidos antes de medir, o que resolve os três critérios de uma
-    vez: "pelo menos 25 caracteres", "pelo menos MIN_PALAVRAS palavras" e "não é só link" —
+    vez: "pelo menos MIN_CARACTERES caracteres", "pelo menos MIN_PALAVRAS palavras" e "não é só link" —
     uma mensagem que só tem URL sobra vazia e é rejeitada.
     """
     if COMANDO_RE.match(conteudo):
@@ -114,10 +114,13 @@ def mensagem_elegivel(
 
     O autor precisa continuar no servidor: se saiu, ninguém consegue acertar e a
     rodada só queima uma mensagem boa.
+
+    O canal do jogo também vale: em muito servidor ele é o próprio chat geral, onde
+    está a maior parte da conversa. As rodadas e os resultados são mensagens do bot
+    e já caem no filtro de bot; a idade mínima evita reciclar papo da rodada atual.
+    ``channel_id`` e ``canal_do_jogo`` ficam na assinatura por compatibilidade.
     """
     if autor_e_bot or not autor_no_servidor:
-        return False
-    if channel_id == canal_do_jogo:
         return False
     return texto_elegivel(conteudo)
 
@@ -143,8 +146,6 @@ def motivo_rejeicao(
         return "de bot"
     if guild.get_member(mensagem.author.id) is None:
         return "autor fora do servidor"
-    if mensagem.channel.id == canal_do_jogo:
-        return "canal do jogo"
     if not texto_elegivel(mensagem.clean_content):
         return "texto curto/comando/link"
     return None
@@ -778,7 +779,10 @@ class QuemFalou(commands.Cog):
         eu = guild.me
         elegiveis = []
         for canal in guild.text_channels:
-            if canal.id in excluidos or canal.id == canal_do_jogo:
+            if canal.id in excluidos:
+                continue
+            # Canal NSFW nunca entra: a rodada sai num canal comum.
+            if canal.is_nsfw():
                 continue
             publico = canal.permissions_for(everyone)
             if not (publico.view_channel and publico.read_message_history):

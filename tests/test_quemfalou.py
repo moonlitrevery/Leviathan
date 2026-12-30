@@ -87,7 +87,7 @@ def test_frase_normal_e_elegivel():
 
 
 def test_curta_demais_nao_entra():
-    curta = "opa beleza cara"
+    curta = "opa blz mano"
     assert len(curta) < MIN_CARACTERES
     assert texto_elegivel(curta) is False
 
@@ -154,7 +154,7 @@ def test_autor_que_saiu_do_servidor_nao_entra():
     )
 
 
-def test_mensagem_do_proprio_canal_do_jogo_nao_entra():
+def test_mensagem_do_proprio_canal_do_jogo_tambem_entra():
     assert (
         mensagem_elegivel(
             conteudo=FRASE,
@@ -163,7 +163,7 @@ def test_mensagem_do_proprio_canal_do_jogo_nao_entra():
             channel_id=CANAL_JOGO,
             canal_do_jogo=CANAL_JOGO,
         )
-        is False
+        is True
     )
 
 
@@ -311,11 +311,17 @@ class FakePermissoes:
 class FakeCanal:
     """Canal com permissões fixas para o @everyone e para o bot."""
 
-    def __init__(self, id: int, *, publico: bool = True, bot_le: bool = True) -> None:
+    def __init__(
+        self, id: int, *, publico: bool = True, bot_le: bool = True, nsfw: bool = False
+    ) -> None:
         self.id = id
+        self._nsfw = nsfw
         self.name = f"canal-{id}"
         self._publico = publico
         self._bot_le = bot_le
+
+    def is_nsfw(self) -> bool:
+        return self._nsfw
 
     def permissions_for(self, alvo):
         return FakePermissoes(self._publico if alvo is EVERYONE else self._bot_le)
@@ -371,8 +377,12 @@ def test_canal_que_o_bot_nao_le_fica_fora():
     assert canais_permitidos([FakeCanal(CANAL_PUBLICO, bot_le=False)]) == set()
 
 
-def test_canal_do_jogo_fica_fora():
-    assert canais_permitidos([FakeCanal(CANAL_JOGO)]) == set()
+def test_canal_do_jogo_entra_no_sorteio():
+    assert canais_permitidos([FakeCanal(CANAL_JOGO)]) == {CANAL_JOGO}
+
+
+def test_canal_nsfw_fica_fora():
+    assert canais_permitidos([FakeCanal(CANAL_PUBLICO, nsfw=True)]) == set()
 
 
 def test_citacao_de_canal_privado_nunca_e_escolhida():
