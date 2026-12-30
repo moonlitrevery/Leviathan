@@ -17,6 +17,7 @@ import asyncio
 import logging
 import random
 import re
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -119,6 +120,34 @@ def mensagem_elegivel(
     if channel_id == canal_do_jogo:
         return False
     return texto_elegivel(conteudo)
+
+
+def motivo_rejeicao(
+    mensagem: Any,
+    *,
+    guild: Any,
+    usadas: set[int],
+    limite: datetime,
+    canal_do_jogo: int,
+) -> str | None:
+    """Por que a mensagem não pode virar rodada (``None`` se pode).
+
+    Os mesmos filtros de :func:`mensagem_elegivel`, mas nomeando o motivo, para o
+    diagnóstico de um sorteio que não achou nada.
+    """
+    if mensagem.id in usadas:
+        return "já usada"
+    if mensagem.created_at >= limite:
+        return "recente demais"
+    if mensagem.author.bot:
+        return "de bot"
+    if guild.get_member(mensagem.author.id) is None:
+        return "autor fora do servidor"
+    if mensagem.channel.id == canal_do_jogo:
+        return "canal do jogo"
+    if not texto_elegivel(mensagem.clean_content):
+        return "texto curto/comando/link"
+    return None
 
 
 def dentro_do_silencio(hora: int, inicio: int, fim: int) -> bool:
@@ -635,6 +664,9 @@ class QuemFalou(commands.Cog):
         # Data da primeira mensagem de cada canal (None = canal vazio). Custa uma
         # chamada à API por canal, então fica em cache enquanto o cog viver.
         self._primeira_msg: dict[int, datetime | None] = {}
+        # Resumo do último sorteio que falhou, por guild: mostrado no /quemfalou
+        # agora para dar para entender por que nada passou nos filtros.
+        self._ultimo_diag: dict[int, str] = {}
 
     async def cog_load(self) -> None:
         self.bot.add_dynamic_items(PalpiteSelect)
@@ -794,6 +826,7 @@ class QuemFalou(commands.Cog):
         usadas: set[int],
         canal: discord.TextChannel,
         limite: datetime,
+        diag: Counter[str] | None = None,
     ) -> list[discord.Message]:
         """Uma tentativa: lê a janela em volta de um instante sorteado do canal."""
         try:
@@ -805,27 +838,28 @@ class QuemFalou(commands.Cog):
             )
             janela = janela_sorteavel(primeira, ultima, limite)
             if janela is None:
+                if diag is not None:
+                    diag["canal sem mensagem antiga"] += 1
                 return []
             inicio, fim = janela
             # Instante aleatório no trecho com mensagens, convertido em snowflake:
             # é o jeito de pedir "mensagens em volta desta data" sem paginar tudo.
             instante = inicio + (fim - inicio) * random.random()
             referencia = discord.Object(id=discord.utils.time_snowflake(instante))
-            return [
-                mensagem
-                async for mensagem in canal.history(
-                    around=referencia, limit=JANELA_HISTORICO
-                )
-                if mensagem.id not in usadas
-                and mensagem.created_at < limite
-                and mensagem_elegivel(
-                    conteudo=mensagem.clean_content,
-                    autor_e_bot=mensagem.author.bot,
-                    autor_no_servidor=guild.get_member(mensagem.author.id) is not None,
-                    channel_id=canal.id,
+            candidatas = []
+            async for mensagem in canal.history(around=referencia, limit=JANELA_HISTORICO):
+                motivo = motivo_rejeicao(
+                    mensagem,
+                    guild=guild,
+                    usadas=usadas,
+                    limite=limite,
                     canal_do_jogo=config.channel_id,
                 )
-            ]
+                if diag is not None:
+                    diag[motivo or "ok"] += 1
+                if motivo is None:
+                    candidatas.append(mensagem)
+            return candidatas
         except (discord.Forbidden, discord.HTTPException) as exc:
             log.warning("Não consegui ler o histórico de #%s: %s", canal.name, exc)
             return []
@@ -842,6 +876,15 @@ class QuemFalou(commands.Cog):
             return None
 
         limite = agora_utc() - IDADE_MINIMA
+        # Sem o cache de membros completo, get_member devolve None e todo autor
+        # parece "fora do servidor". Garante o cache antes de filtrar.
+        if not guild.chunked:
+            try:
+                await guild.chunk()
+            except discord.HTTPException:
+                log.warning("Não consegui carregar os membros da guild %d", guild.id)
+        diag: Counter[str] = Counter()
+        lidos: set[str] = set()
 
         async def tentar_tudo() -> discord.Message | None:
             restantes = TENTATIVAS_HISTORICO
@@ -858,9 +901,13 @@ class QuemFalou(commands.Cog):
                     lote.append(canal)
                     pool = [(c, p) for c, p in pool if c.id != canal.id]
                 restantes -= len(lote)
+                lidos.update(f"#{c.name}" for c in lote)
 
                 resultados = await asyncio.gather(
-                    *(self._tentar_canal(guild, config, usadas, c, limite) for c in lote)
+                    *(
+                        self._tentar_canal(guild, config, usadas, c, limite, diag)
+                        for c in lote
+                    )
                 )
                 candidatas = [m for lista in resultados for m in lista]
                 if candidatas:
@@ -873,7 +920,16 @@ class QuemFalou(commands.Cog):
             log.warning("Sorteio do histórico passou de %.0fs", TEMPO_MAX_SORTEIO)
             escolhida = None
         if escolhida is None:
-            log.info("Nenhuma mensagem elegível após %d tentativas", TENTATIVAS_HISTORICO)
+            resumo = ", ".join(f"{motivo}: {n}" for motivo, n in diag.most_common()) or "nada lido"
+            self._ultimo_diag[guild.id] = (
+                f"{len(canais)} canais públicos; lidos {', '.join(sorted(lidos)) or 'nenhum'}. "
+                f"Mensagens: {resumo}."
+            )
+            log.info(
+                "Nenhuma mensagem elegível após %d tentativas | %s",
+                TENTATIVAS_HISTORICO,
+                self._ultimo_diag[guild.id],
+            )
         return escolhida
 
     async def sortear(
@@ -1208,10 +1264,11 @@ class QuemFalou(commands.Cog):
         await interaction.response.defer(ephemeral=True, thinking=True)
         rodada = await self.iniciar_rodada(interaction.guild_id, forcar=True)
         if rodada is None:
-            await interaction.followup.send(
-                "Não achei nenhuma mensagem elegível agora. Tente de novo mais tarde.",
-                ephemeral=True,
-            )
+            diag = self._ultimo_diag.pop(interaction.guild_id, None)
+            texto = "Não achei nenhuma mensagem elegível agora. Tente de novo mais tarde."
+            if diag:
+                texto += f"\n-# {diag}"[:1900]
+            await interaction.followup.send(texto, ephemeral=True)
             return
         await interaction.followup.send(
             f"Rodada no ar em <#{config.channel_id}>.", ephemeral=True
